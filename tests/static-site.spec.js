@@ -548,3 +548,99 @@ test.describe("静的版の書き出し・読み込み", () => {
     await expect(page.locator("#view-reset")).toBeVisible();
   });
 });
+
+test.describe("静的版: タスクの状態（5段階）", () => {
+  const badge = (item) => item.locator(".task-status");
+  const stored = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key) || "[]"), STORAGE_KEY);
+
+  test("開始・終了・完了で自動的に切り替わる", async ({ page }) => {
+    await open(page);
+    await addTask(page, "買い物");
+    await addTask(page, "英語の勉強");
+
+    const item = page.locator(".task-item", { hasText: "英語の勉強" });
+    await expect(badge(item)).toHaveText("未着手");
+    await item.locator(".task-timer").click();
+    await expect(badge(item)).toHaveText("進行中");
+    await item.locator(".task-timer").click();
+    await expect(badge(item)).toHaveText("一時停止");
+    await item.locator(".task-checkbox").check();
+    await expect(badge(item)).toHaveText("完了");
+    await expect(item.locator(".task-timer")).toHaveCount(0);
+    await item.locator(".task-checkbox").uncheck();
+    await expect(badge(item)).toHaveText("一時停止");
+
+    const other = page.locator(".task-item", { hasText: "買い物" });
+    await other.locator(".task-checkbox").check();
+    await other.locator(".task-checkbox").uncheck();
+    await expect(badge(other)).toHaveText("未着手");
+
+    const byText = Object.fromEntries((await stored(page)).map((t) => [t.text, t]));
+    expect(byText["英語の勉強"]).toMatchObject({ status: "paused", completed: false });
+    expect(byText["買い物"]).toMatchObject({ status: "todo", completed: false });
+  });
+
+  test("編集画面で保留・完了に切り替えられる。進行中に完了すると計時を終えてコメントに残す", async ({ page }) => {
+    await open(page);
+    await addTask(page, "返事待ち");
+    await addTask(page, "英語の勉強");
+
+    const waiting = page.locator(".task-item", { hasText: "返事待ち" });
+    await waiting.locator(".task-edit").click();
+    await page.selectOption("#edit-status", "onhold");
+    await page.click("#edit-save");
+    await expect(badge(waiting)).toHaveText("保留");
+    await expect(waiting.locator(".task-timer")).toHaveCount(0);
+
+    const item = page.locator(".task-item", { hasText: "英語の勉強" });
+    await item.locator(".task-timer").click();
+    await item.locator(".task-edit").click();
+    await page.selectOption("#edit-status", "done");
+    await page.click("#edit-save");
+    await expect(badge(item)).toHaveText("完了");
+    await expect(item.locator(".task-running")).toHaveCount(0);
+
+    const english = (await stored(page)).find((t) => t.text === "英語の勉強");
+    expect(english).toMatchObject({ status: "done", completed: true });
+    expect(english.sessions[0].endedAt).toEqual(expect.any(Number));
+    expect(english.comment).toMatch(/^1回目: \d{2}:\d{2}:\d{2}\n合計: \d{2}:\d{2}:\d{2}$/);
+  });
+
+  test("状態で絞り込め、状態ごとの件数が出る", async ({ page }) => {
+    await open(page, [
+      { id: "a", text: "A", completed: false, status: "onhold", createdAt: 3 },
+      { id: "b", text: "B", completed: true, status: "done", createdAt: 2 },
+      { id: "c", text: "C", completed: false, status: "todo", createdAt: 1 },
+    ]);
+    await expect(page.locator("#status-filter option")).toHaveText([
+      "すべて（3）",
+      "未着手（1）",
+      "進行中（0）",
+      "一時停止（0）",
+      "保留（1）",
+      "完了（1）",
+    ]);
+    await page.selectOption("#status-filter", "onhold");
+    expect(await page.locator(".task-text").allInnerTexts()).toEqual(["A"]);
+  });
+
+  test("状態を持たない古いデータは記録から推し量る", async ({ page }) => {
+    await open(page, [
+      { id: "1", text: "完了済み", completed: true, createdAt: 4 },
+      { id: "2", text: "進行中", completed: false, createdAt: 3, sessions: [{ startedAt: 1, endedAt: null }] },
+      { id: "3", text: "記録あり", completed: false, createdAt: 2, sessions: [{ startedAt: 1, endedAt: 2 }] },
+      { id: "4", text: "記録なし", completed: false, createdAt: 1 },
+      // 古い版で完了を外した（status と completed が食い違う）もの
+      { id: "5", text: "食い違い", completed: false, status: "done", createdAt: 0 },
+    ]);
+    const expected = { 完了済み: "完了", 進行中: "進行中", 記録あり: "一時停止", 記録なし: "未着手", 食い違い: "未着手" };
+    for (const [text, label] of Object.entries(expected)) {
+      await expect(badge(page.locator(".task-item", { hasText: text }))).toHaveText(label);
+    }
+
+    // 何か保存すると、推し量った状態が書き込まれる
+    await addTask(page, "新しい");
+    const statuses = Object.fromEntries((await stored(page)).map((t) => [t.text, t.status]));
+    expect(statuses).toEqual({ 完了済み: "done", 進行中: "doing", 記録あり: "paused", 記録なし: "todo", 食い違い: "todo", 新しい: "todo" });
+  });
+});
