@@ -128,6 +128,18 @@
 
       <!-- 期日での絞り込みと並べ替え。選んだ内容はこの端末に覚えておく -->
       <div class="view-controls">
+        <!-- 状態での絞り込み。各項目に件数を出す（script.js が書き換える） -->
+        <label class="view-field">
+          <span class="view-label">状態</span>
+          <select id="status-filter" class="view-select">
+            <option value="all">すべて</option>
+            <option value="todo">未着手</option>
+            <option value="doing">進行中</option>
+            <option value="paused">一時停止</option>
+            <option value="onhold">保留</option>
+            <option value="done">完了</option>
+          </select>
+        </label>
         <label class="view-field">
           <span class="view-label">期日</span>
           <select id="due-filter" class="view-select">
@@ -194,6 +206,16 @@
         <label class="field">
           <span class="field-label">期日（空にすると期日なし）</span>
           <input type="date" id="edit-due" class="text-input due-input" />
+        </label>
+        <label class="field">
+          <span class="field-label">状態</span>
+          <select id="edit-status" class="text-input">
+            <option value="todo">未着手</option>
+            <option value="doing">進行中</option>
+            <option value="paused">一時停止</option>
+            <option value="onhold">保留</option>
+            <option value="done">完了</option>
+          </select>
         </label>
         <label class="field">
           <span class="field-label">コメント（「終了」を押すと作業時間が追記されます）</span>

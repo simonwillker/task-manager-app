@@ -1396,3 +1396,162 @@ test.describe("開始・終了と学習履歴", () => {
     expect(ended.sessions[0].endedAt).toBeGreaterThanOrEqual(ended.sessions[0].startedAt);
   });
 });
+
+test.describe("タスクの状態（5段階）", () => {
+  const badge = (item) => item.locator(".task-status");
+
+  test("開始・終了・完了で自動的に切り替わる", async ({ page }) => {
+    await register(page);
+    await addTasks(page, ["英語の勉強", "買い物"]);
+
+    const item = page.locator(".task-item", { hasText: "英語の勉強" });
+    await expect(badge(item)).toHaveText("未着手");
+    await item.locator(".task-timer").click();
+    await expect(badge(item)).toHaveText("進行中");
+    await item.locator(".task-timer").click();
+    await expect(badge(item)).toHaveText("一時停止");
+    await item.locator(".task-checkbox").check();
+    await expect(badge(item)).toHaveText("完了");
+    // 完了したタスクは開始できない
+    await expect(item.locator(".task-timer")).toHaveCount(0);
+    // 作業記録があるので、完了を外すと一時停止に戻る
+    await item.locator(".task-checkbox").uncheck();
+    await expect(badge(item)).toHaveText("一時停止");
+
+    // 作業記録が無ければ未着手に戻る
+    const other = page.locator(".task-item", { hasText: "買い物" });
+    await other.locator(".task-checkbox").check();
+    await expect(badge(other)).toHaveText("完了");
+    await other.locator(".task-checkbox").uncheck();
+    await expect(badge(other)).toHaveText("未着手");
+
+    await page.reload();
+    await expect(badge(item)).toHaveText("一時停止");
+    await expect(badge(other)).toHaveText("未着手");
+  });
+
+  test("編集画面で保留・完了に切り替えられる。進行中に完了すると計時を終えてコメントに残す", async ({ page }) => {
+    await register(page);
+    await addTasks(page, ["返事待ち", "英語の勉強"]);
+
+    const waiting = page.locator(".task-item", { hasText: "返事待ち" });
+    await waiting.locator(".task-edit").click();
+    await page.selectOption("#edit-status", "onhold");
+    await page.click("#edit-save");
+    await expect(badge(waiting)).toHaveText("保留");
+    // 保留中は開始させない
+    await expect(waiting.locator(".task-timer")).toHaveCount(0);
+
+    const item = page.locator(".task-item", { hasText: "英語の勉強" });
+    await item.locator(".task-timer").click();
+    await expect(badge(item)).toHaveText("進行中");
+    await item.locator(".task-edit").click();
+    await expect(page.locator("#edit-status")).toHaveValue("doing");
+    await page.selectOption("#edit-status", "done");
+    await page.click("#edit-save");
+    await expect(badge(item)).toHaveText("完了");
+    await expect(item.locator(".task-running")).toHaveCount(0);
+    await expect(item.locator(".task-checkbox")).toBeChecked();
+
+    await item.locator(".task-edit").click();
+    await expect(page.locator("#edit-comment")).toHaveValue(/^1回目: \d{2}:\d{2}:\d{2}\n合計: \d{2}:\d{2}:\d{2}$/);
+  });
+
+  test("状態で絞り込め、状態ごとの件数が出る", async ({ page }) => {
+    await register(page);
+    await addTasks(page, ["A", "B", "C"]);
+    await page.locator(".task-item", { hasText: "A" }).locator(".task-timer").click();
+    await expect(page.locator(".task-item", { hasText: "A" }).locator(".task-status")).toHaveText("進行中");
+    await page.locator(".task-item", { hasText: "B" }).locator(".task-checkbox").check();
+    await expect(page.locator(".task-item", { hasText: "B" }).locator(".task-status")).toHaveText("完了");
+
+    const options = page.locator("#status-filter option");
+    await expect(options).toHaveText(["すべて（3）", "未着手（1）", "進行中（1）", "一時停止（0）", "保留（0）", "完了（1）"]);
+
+    await page.selectOption("#status-filter", "doing");
+    expect(await page.locator(".task-text").allInnerTexts()).toEqual(["A"]);
+    await page.selectOption("#status-filter", "onhold");
+    await expect(page.locator("#empty-state")).toHaveText("この条件に合うタスクはありません");
+    await page.click("#view-reset");
+    await expect(page.locator("#status-filter")).toHaveValue("all");
+    await expect(page.locator(".task-item")).toHaveCount(3);
+  });
+
+  test("API: status の変更と、不正な値・食い違いの拒否", async ({ request }) => {
+    await registerVerifiedViaApi(request);
+    const { task } = await (await request.post("/api/tasks", { headers: API_HEADERS, data: { text: "API" } })).json();
+    expect(task).toMatchObject({ status: "todo", completed: false });
+    const url = `/api/tasks/${task.id}`;
+    const patch = (data) => request.patch(url, { headers: API_HEADERS, data });
+
+    const bad = await patch({ status: "waiting" });
+    expect(bad.status()).toBe(400);
+    expect((await bad.json()).code).toBe("invalid_status");
+    expect((await patch({ status: "done", completed: false })).status()).toBe(400);
+    expect((await patch({ status: "doing", timer: "start" })).status()).toBe(400);
+
+    // 保留は開始できない
+    expect((await (await patch({ status: "onhold" })).json()).task.status).toBe("onhold");
+    const onHoldStart = await patch({ timer: "start" });
+    expect(onHoldStart.status()).toBe(409);
+    expect((await onHoldStart.json()).code).toBe("task_on_hold");
+
+    // 手で進行中にすると計時が始まり、完了にすると終わる
+    const doing = (await (await patch({ status: "doing" })).json()).task;
+    expect(doing.sessions).toEqual([{ startedAt: expect.any(Number), endedAt: null }]);
+    const done = (await (await patch({ status: "done" })).json()).task;
+    expect(done).toMatchObject({ status: "done", completed: true });
+    expect(done.sessions[0].endedAt).toEqual(expect.any(Number));
+    expect(done.comment).toMatch(/^1回目: .+\n合計: .+$/);
+    expect((await patch({ timer: "start" })).status()).toBe(409);
+
+    // 読み込みでは書き出した状態を引き継ぐ（進行中は計時を持ち込まないので一時停止）
+    const imported = await request.post("/api/tasks/import", {
+      headers: API_HEADERS,
+      data: { tasks: [{ text: "保留もの", status: "onhold" }, { text: "途中", status: "doing" }, { text: "古い", completed: true }] },
+    });
+    const byText = Object.fromEntries((await imported.json()).tasks.map((t) => [t.text, t]));
+    expect(byText["保留もの"]).toMatchObject({ status: "onhold", completed: false });
+    expect(byText["途中"]).toMatchObject({ status: "paused", completed: false });
+    expect(byText["古い"]).toMatchObject({ status: "done", completed: true });
+  });
+
+  test("マイグレーション: 既存のタスクの状態を記録から推し量る", () => {
+    const { DatabaseSync } = require("node:sqlite");
+    const { openDatabase, MIGRATIONS } = require("../server/db");
+    const file = path.join(__dirname, "..", "test-results", `migrate-${Date.now()}.db`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+
+    // 状態の列が無かったころ（マイグレーション 6 まで）の DB を作る
+    const old = new DatabaseSync(file);
+    for (let v = 1; v <= 6; v++) old.exec(MIGRATIONS[v - 1]);
+    old.exec("PRAGMA user_version = 6");
+    old.exec("INSERT INTO users (email, password_hash, created_at) VALUES ('m@example.com', 'x', 0)");
+    const insert = old.prepare("INSERT INTO tasks (id, user_id, text, completed, created_at) VALUES (?, 1, ?, ?, 0)");
+    insert.run("done", "完了済み", 1);
+    insert.run("doing", "進行中", 0);
+    insert.run("paused", "記録あり", 0);
+    insert.run("todo", "記録なし", 0);
+    old.exec(`
+      INSERT INTO task_sessions (task_id, started_at, ended_at) VALUES ('doing', 1, NULL);
+      INSERT INTO task_sessions (task_id, started_at, ended_at) VALUES ('paused', 1, 2);
+      INSERT INTO task_sessions (task_id, started_at, ended_at) VALUES ('done', 1, 2);
+    `);
+    old.close();
+
+    const db = openDatabase(file);
+    try {
+      const rows = db.prepare("SELECT id, status, completed FROM tasks ORDER BY id").all();
+      expect(rows.map((r) => [r.id, r.status, r.completed])).toEqual([
+        ["doing", "doing", 0],
+        ["done", "done", 1],
+        ["paused", "paused", 0],
+        ["todo", "todo", 0],
+      ]);
+      expect(() => db.exec("UPDATE tasks SET status = 'bogus' WHERE id = 'todo'")).toThrow();
+    } finally {
+      db.close();
+      for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(file + suffix, { force: true });
+    }
+  });
+});

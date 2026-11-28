@@ -74,6 +74,7 @@
   const editText = $("edit-text");
   const editDue = $("edit-due");
   const editComment = $("edit-comment");
+  const editStatus = $("edit-status");
   const editError = $("edit-error");
   const editSave = $("edit-save");
   const editCancel = $("edit-cancel");
@@ -103,13 +104,25 @@
   const dueFilterSelect = $("due-filter");
   const sortOrderSelect = $("sort-order");
   const viewResetBtn = $("view-reset");
+  const statusFilterSelect = $("status-filter");
 
-  /** @type {{id: string, text: string, completed: boolean, createdAt: number}[]} */
+  /** タスクの状態と画面での呼び名。並びは絞り込み・編集のメニューと同じ */
+  const STATUS_LABELS = {
+    todo: "未着手",
+    doing: "進行中",
+    paused: "一時停止",
+    onhold: "保留",
+    done: "完了",
+  };
+
+  /** @type {{id: string, text: string, completed: boolean, status: string, createdAt: number}[]} */
   let tasks = [];
   let currentFilter = "all";
   /** 期日での絞り込み（all / overdue / today / week / none）とその中の並び順（created / due） */
   let currentDue = "all";
   let currentSort = "created";
+  /** 状態での絞り込み（all か STATUS_LABELS のキー） */
+  let currentStatus = "all";
   let authMode = "login";
   let signedIn = false;
   /** 管理者だけがタスクを削除できる。実際の可否はサーバーが毎回判定する */
@@ -560,6 +573,9 @@
     editText.value = task.text;
     editDue.value = task.dueDate || "";
     editComment.value = task.comment || "";
+    editStatus.value = task.status;
+    // 開いたときの状態を覚えておき、変えたときだけ送る（変えていないのに計時を止めたりしない）
+    editStatus.dataset.initial = task.status;
     showMessage(editError, "");
     editDialog.showModal();
   }
@@ -569,13 +585,11 @@
     if (editDialog.open) editDialog.close();
   }
 
-  async function saveEdit(id, text, dueDate, comment) {
+  async function saveEdit(id, text, dueDate, comment, status) {
     try {
-      const data = await api("PATCH", `/api/tasks/${encodeURIComponent(id)}`, {
-        text,
-        dueDate: dueDate || null,
-        comment,
-      });
+      const body = { text, dueDate: dueDate || null, comment };
+      if (status) body.status = status;
+      const data = await api("PATCH", `/api/tasks/${encodeURIComponent(id)}`, body);
       tasks = tasks.map((t) => (t.id === id ? data.task : t));
       afterChange();
     } catch (err) {
@@ -593,7 +607,8 @@
     const id = editingId;
     if (!id) return closeEditDialog();
     submitForm(editSave, editError, async () => {
-      await saveEdit(id, editText.value.trim(), editDue.value, editComment.value);
+      const status = editStatus.value !== editStatus.dataset.initial ? editStatus.value : null;
+      await saveEdit(id, editText.value.trim(), editDue.value, editComment.value, status);
       closeEditDialog();
     });
   });
@@ -685,6 +700,7 @@
         tasks: tasks.map((t) => ({
           text: t.text,
           completed: t.completed,
+          status: t.status,
           createdAt: t.createdAt,
           dueDate: t.dueDate || null,
         })),
@@ -884,6 +900,7 @@
     let list = tasks;
     if (currentFilter === "active") list = list.filter((t) => !t.completed);
     else if (currentFilter === "completed") list = list.filter((t) => t.completed);
+    if (currentStatus !== "all") list = list.filter((t) => t.status === currentStatus);
     const dueMatch = DUE_FILTERS[currentDue] || DUE_FILTERS.all;
     if (currentDue !== "all") list = list.filter(dueMatch);
     // 並べ替えるときだけ写す。元の配列（＝追加順）は崩さない
@@ -928,7 +945,12 @@
         if (task.completed) toggleSelected(task.id);
       });
 
+      const badge = document.createElement("span");
+      badge.className = `task-status status-${task.status}`;
+      badge.textContent = STATUS_LABELS[task.status] || task.status;
+
       li.appendChild(checkbox);
+      li.appendChild(badge);
       li.appendChild(span);
 
       if (task.dueDate) {
@@ -953,8 +975,8 @@
         li.appendChild(since);
       }
 
-      // 完了済みでも、進行中のままなら終了できるようにしておく
-      if (!selectMode && (!task.completed || running)) {
+      // 保留・完了のあいだは開始させない。ただし古いデータで計時が残っていれば終了はできるようにする
+      if (!selectMode && (running || (task.status !== "onhold" && task.status !== "done"))) {
         const timerBtn = document.createElement("button");
         timerBtn.type = "button";
         timerBtn.className = "task-timer" + (running ? " running" : "");
@@ -1015,7 +1037,7 @@
 
     emptyState.hidden = filtered.length !== 0;
     // 絞り込みで消えているのか、そもそも無いのかが分かるようにする
-    const narrowed = currentFilter !== "all" || currentDue !== "all";
+    const narrowed = currentFilter !== "all" || currentDue !== "all" || currentStatus !== "all";
     emptyState.textContent = narrowed && tasks.length > 0 ? "この条件に合うタスクはありません" : "タスクはまだありません";
 
     const activeCount = tasks.filter((t) => !t.completed).length;
@@ -1023,7 +1045,17 @@
     countLabel.textContent =
       `${tasks.length} 件のタスク（未完了 ${activeCount} 件）` + (overdue > 0 ? ` · 期限切れ ${overdue} 件` : "");
     viewResetBtn.hidden = !narrowed;
+    updateStatusCounts();
     updateSelectionBar();
+  }
+
+  /** 状態の絞り込みメニューに、状態ごとの件数を出す */
+  function updateStatusCounts() {
+    for (const option of statusFilterSelect.options) {
+      const key = option.value;
+      const count = key === "all" ? tasks.length : tasks.filter((t) => t.status === key).length;
+      option.textContent = `${key === "all" ? "すべて" : STATUS_LABELS[key]}（${count}）`;
+    }
   }
 
   form.addEventListener("submit", (e) => {
@@ -1082,6 +1114,11 @@
     });
   });
 
+  statusFilterSelect.addEventListener("change", () => {
+    currentStatus = STATUS_LABELS[statusFilterSelect.value] ? statusFilterSelect.value : "all";
+    render();
+  });
+
   dueFilterSelect.addEventListener("change", () => {
     currentDue = DUE_FILTERS[dueFilterSelect.value] ? dueFilterSelect.value : "all";
     saveViewState();
@@ -1097,6 +1134,8 @@
   viewResetBtn.addEventListener("click", () => {
     currentFilter = "all";
     currentDue = "all";
+    currentStatus = "all";
+    statusFilterSelect.value = "all";
     filterButtons.forEach((b) => b.classList.toggle("active", b.dataset.filter === "all"));
     dueFilterSelect.value = "all";
     saveViewState();

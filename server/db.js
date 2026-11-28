@@ -77,6 +77,20 @@ const MIGRATIONS = [
   `
     ALTER TABLE tasks ADD COLUMN comment TEXT NOT NULL DEFAULT '';
   `,
+  // 7: タスクの状態（5段階）。completed は残し、status と同じ値（done ⇔ 1）を保つ。
+  //    既存のタスクは今あるデータから推し量る:
+  //    完了済み → done / 進行中の記録あり → doing / 記録あり → paused / それ以外 → todo
+  //    （public/localBackend.js の inferStatus と同じ規則）
+  `
+    ALTER TABLE tasks ADD COLUMN status TEXT NOT NULL DEFAULT 'todo'
+      CHECK (status IN ('todo', 'doing', 'paused', 'onhold', 'done'));
+    UPDATE tasks SET status = CASE
+      WHEN completed = 1 THEN 'done'
+      WHEN EXISTS (SELECT 1 FROM task_sessions s WHERE s.task_id = tasks.id AND s.ended_at IS NULL) THEN 'doing'
+      WHEN EXISTS (SELECT 1 FROM task_sessions s WHERE s.task_id = tasks.id) THEN 'paused'
+      ELSE 'todo'
+    END;
+  `,
 ];
 
 /** SQLite データベースを開き、未適用のマイグレーションを実行する（":memory:" も指定可） */
@@ -103,4 +117,5 @@ function openDatabase(filename) {
   return db;
 }
 
-module.exports = { openDatabase };
+// MIGRATIONS はテスト（古いスキーマの DB を作ってから移行を確かめる）でも使う
+module.exports = { openDatabase, MIGRATIONS };

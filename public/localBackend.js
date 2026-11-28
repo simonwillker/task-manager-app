@@ -20,6 +20,8 @@
   const MAX_IMPORT_TASKS = 1000;
   // サーバー版の MAX_BULK_DELETE_IDS と同じ
   const MAX_BULK_DELETE_IDS = 1000;
+  // サーバー版の TASK_STATUSES と同じ
+  const TASK_STATUSES = ["todo", "doing", "paused", "onhold", "done"];
 
   // サーバー版の DELETE_PASSWORD にあたるもの。
   // 静的配信では値を隠せない（このファイルを読めば分かる）。
@@ -55,17 +57,62 @@
     return parsed.filter((t) => t && typeof t.id === "string" && typeof t.text === "string").map(normalize);
   }
 
-  /** 古い版が書いた項目にも dueDate と createdAt を補う */
+  /**
+   * 状態を持たない古いデータの状態を推し量る。サーバー版のマイグレーション 7 と同じ規則:
+   * 完了済み → done / 進行中の記録あり → doing / 記録あり → paused / それ以外 → todo
+   */
+  function inferStatus(completed, sessions) {
+    if (completed) return "done";
+    if (sessions.some((s) => s.endedAt === null)) return "doing";
+    if (sessions.length > 0) return "paused";
+    return "todo";
+  }
+
+  /** 古い版が書いた項目にも dueDate・createdAt・status を補う */
   function normalize(task) {
+    const completed = task.completed === true;
+    const sessions = normalizeSessions(task.sessions);
+    // 状態が無い・壊れている・completed と食い違う（古い版で完了を切り替えた）ときは推し量り直す
+    const status =
+      TASK_STATUSES.includes(task.status) && (task.status === "done") === completed
+        ? task.status
+        : inferStatus(completed, sessions);
     return {
       id: task.id,
       text: task.text,
-      completed: task.completed === true,
+      completed,
+      status,
       createdAt: Number.isFinite(task.createdAt) ? task.createdAt : 0,
       dueDate: isValidDueDate(task.dueDate) ? task.dueDate : null,
       comment: typeof task.comment === "string" ? task.comment : "",
-      sessions: normalizeSessions(task.sessions),
+      sessions,
     };
+  }
+
+  /** 書き出した本文を読み込むときの状態。server/app.js の importedStatus と同じ */
+  function importedStatus(item) {
+    if (item.completed === true || item.status === "done") return "done";
+    if (item.status === "onhold") return "onhold";
+    if (item.status === "paused" || item.status === "doing") return "paused";
+    return "todo";
+  }
+
+  /** 進行中の作業を終え、コメントに作業時間を書き足す。server/app.js の closeSession と同じ */
+  function closeSession(task) {
+    const open = task.sessions.find((s) => s.endedAt === null);
+    if (!open) return;
+    open.endedAt = Date.now();
+    const durations = task.sessions.filter((s) => s.endedAt !== null).map((s) => s.endedAt - s.startedAt);
+    task.comment = appendWorkTime(task.comment, durations);
+  }
+
+  /** 状態を target に移す。server/app.js の moveStatus と同じ（doing のときだけ計時中にする） */
+  function moveStatus(task, target) {
+    const running = task.sessions.some((s) => s.endedAt === null);
+    if (running && target !== "doing") closeSession(task);
+    if (!running && target === "doing") task.sessions.push({ startedAt: Date.now(), endedAt: null });
+    task.status = target;
+    task.completed = target === "done";
   }
 
   /** 作業記録。壊れた行は捨てる（進行中は endedAt が null） */
@@ -229,10 +276,12 @@
       for (const item of incoming) {
         if (!item || typeof item.text !== "string" || !item.text.trim()) continue;
         const createdAt = Number(item.createdAt);
+        const status = importedStatus(item);
         tasks.push({
           id: makeId(),
           text: item.text.trim().slice(0, MAX_TASK_LENGTH),
-          completed: item.completed === true,
+          completed: status === "done",
+          status,
           createdAt: Number.isFinite(createdAt) && createdAt > 0 && createdAt <= now ? createdAt : now,
           dueDate: isValidDueDate(item.dueDate) ? item.dueDate : null,
           comment: "",
@@ -271,7 +320,7 @@
       if (method === "POST") {
         const text = parseTaskText(body?.text);
         const dueDate = parseDueDate(body?.dueDate);
-        const task = { id: makeId(), text, completed: false, createdAt: Date.now(), dueDate, comment: "", sessions: [] };
+        const task = { id: makeId(), text, completed: false, status: "todo", createdAt: Date.now(), dueDate, comment: "", sessions: [] };
         const tasks = readTasks();
         tasks.push(task);
         writeTasks(tasks);
@@ -287,40 +336,60 @@
       const index = tasks.findIndex((t) => t.id === id);
 
       if (method === "PATCH") {
-        const hasText = body && Object.prototype.hasOwnProperty.call(body, "text");
-        const hasCompleted = body && Object.prototype.hasOwnProperty.call(body, "completed");
-        const hasDueDate = body && Object.prototype.hasOwnProperty.call(body, "dueDate");
-        const hasComment = body && Object.prototype.hasOwnProperty.call(body, "comment");
+        // 確かめる順番と結果は server/app.js の updateTask と同じ
+        const has = (key) => body && Object.prototype.hasOwnProperty.call(body, key);
+        const hasText = has("text");
+        const hasCompleted = body && body.completed !== undefined;
+        const hasStatus = body && body.status !== undefined;
+        const hasDueDate = has("dueDate");
+        const hasComment = has("comment");
         const hasTimer = body && body.timer !== undefined;
-        if (!hasText && !hasCompleted && !hasDueDate && !hasComment && !hasTimer) fail(400, "変更する内容がありません");
-        if (hasTimer && body.timer !== "start" && body.timer !== "end") fail(400, "リクエストの形式が正しくありません");
+        const invalid = "リクエストの形式が正しくありません";
+        if (!hasText && !hasCompleted && !hasStatus && !hasDueDate && !hasComment && !hasTimer) {
+          fail(400, "変更する内容がありません");
+        }
+        if (hasTimer && body.timer !== "start" && body.timer !== "end") fail(400, invalid);
+        if (hasCompleted && typeof body.completed !== "boolean") fail(400, invalid);
+        if (hasStatus && !TASK_STATUSES.includes(body.status)) fail(400, "状態の値が正しくありません", "invalid_status");
+        if (hasStatus && hasTimer) fail(400, invalid);
+        if (hasStatus && hasCompleted && body.completed !== (body.status === "done")) fail(400, invalid);
+
+        const text = hasText ? parseTaskText(body.text) : null;
+        const dueDate = hasDueDate ? parseDueDate(body.dueDate) : null;
+        const comment = hasComment ? parseComment(body.comment) : null;
         if (index === -1) fail(404, "タスクが見つかりません");
 
+        // 途中で失敗しても半端に書き換わらないよう、写しを直してから保存する
+        const task = { ...tasks[index], sessions: tasks[index].sessions.map((s) => ({ ...s })) };
+        const before = task.status;
+        if (hasText) task.text = text;
+        if (hasDueDate) task.dueDate = dueDate;
+        if (hasComment) task.comment = comment;
+
         if (hasTimer) {
-          const open = tasks[index].sessions.find((s) => s.endedAt === null);
+          const open = task.sessions.find((s) => s.endedAt === null);
           if (body.timer === "start") {
             if (open) fail(409, "すでに開始しています", "already_started");
-            tasks[index].sessions.push({ startedAt: Date.now(), endedAt: null });
+            if (before === "onhold") fail(409, "保留中のタスクは開始できません", "task_on_hold");
+            if (before === "done") fail(409, "完了したタスクは開始できません", "task_done");
+            moveStatus(task, "doing");
           } else {
             if (!open) fail(409, "開始していません", "not_started");
-            open.endedAt = Date.now();
-            const durations = tasks[index].sessions
-              .filter((s) => s.endedAt !== null)
-              .map((s) => s.endedAt - s.startedAt);
-            tasks[index].comment = appendWorkTime(tasks[index].comment, durations);
+            closeSession(task);
+            if (before === "doing") moveStatus(task, "paused");
           }
         }
 
-        if (hasText) tasks[index].text = parseTaskText(body.text);
-        if (hasCompleted) {
-          if (typeof body.completed !== "boolean") fail(400, "completed には true か false を指定してください");
-          tasks[index].completed = body.completed;
+        let target = hasStatus ? body.status : null;
+        if (!hasStatus && hasCompleted) {
+          if (body.completed) target = "done";
+          else if (before === "done") target = task.sessions.length > 0 ? "paused" : "todo";
         }
-        if (hasDueDate) tasks[index].dueDate = parseDueDate(body.dueDate);
-        if (hasComment) tasks[index].comment = parseComment(body.comment);
+        if (target) moveStatus(task, target);
 
+        tasks[index] = task;
         writeTasks(tasks);
-        return { task: tasks[index] };
+        return { task };
       }
 
       if (method === "DELETE") {

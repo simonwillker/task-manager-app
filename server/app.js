@@ -17,6 +17,8 @@ const MAX_TASK_LENGTH = 200;
 const MAX_COMMENT_LENGTH = 2000;
 const MAX_IMPORT_TASKS = 1000;
 const MAX_BULK_DELETE_IDS = 1000;
+/** タスクの状態。並びは画面の表示順と同じ（public/localBackend.js の TASK_STATUSES と同じ） */
+const TASK_STATUSES = ["todo", "doing", "paused", "onhold", "done"];
 const MIN_PASSWORD_LENGTH = 8;
 const MAX_PASSWORD_LENGTH = 128;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -184,6 +186,24 @@ function parseComment(value) {
   return value;
 }
 
+function parseStatus(value) {
+  if (typeof value !== "string" || !TASK_STATUSES.includes(value)) {
+    throw new HttpError(400, "状態の値が正しくありません", { code: "invalid_status" });
+  }
+  return value;
+}
+
+/**
+ * 書き出した本文を読み込むときの状態。作業記録は持ち込まないので、
+ * 進行中だったものは一時停止として入れる（計時中のまま入れても、いつ始めたのか分からない）。
+ */
+function importedStatus(item) {
+  if (item.completed === true || item.status === "done") return "done";
+  if (item.status === "onhold") return "onhold";
+  if (item.status === "paused" || item.status === "doing") return "paused";
+  return "todo";
+}
+
 function formatDuration(ms) {
   const total = Math.max(0, Math.floor(ms / 1000));
   const pad = (n) => String(n).padStart(2, "0");
@@ -247,6 +267,8 @@ function toTask(row, sessions = []) {
     id: row.id,
     text: row.text,
     completed: Boolean(row.completed),
+    // todo / doing / paused / onhold / done。completed は status === "done" と常に同じ
+    status: row.status,
     createdAt: row.created_at,
     dueDate: row.due_date || null,
     comment: row.comment || "",
@@ -345,15 +367,18 @@ function createApp({
     deleteExpiredEmailTokens: db.prepare("DELETE FROM email_tokens WHERE expires_at <= ?"),
 
     listTasks: db.prepare(`
-      SELECT id, text, completed, created_at, due_date, comment FROM tasks
+      SELECT id, text, completed, status, created_at, due_date, comment FROM tasks
       WHERE user_id = ? ORDER BY created_at DESC, rowid DESC
     `),
-    findTask: db.prepare("SELECT id, text, completed, created_at, due_date, comment FROM tasks WHERE id = ? AND user_id = ?"),
+    findTask: db.prepare("SELECT id, text, completed, status, created_at, due_date, comment FROM tasks WHERE id = ? AND user_id = ?"),
     insertTask: db.prepare(
-      "INSERT INTO tasks (id, user_id, text, completed, created_at, due_date) VALUES (?, ?, ?, ?, ?, ?)"
+      "INSERT INTO tasks (id, user_id, text, completed, status, created_at, due_date) VALUES (?, ?, ?, ?, ?, ?, ?)"
     ),
     updateTaskText: db.prepare("UPDATE tasks SET text = ? WHERE id = ? AND user_id = ?"),
-    updateTaskCompleted: db.prepare("UPDATE tasks SET completed = ? WHERE id = ? AND user_id = ?"),
+    // completed は status から決める（2つがずれないよう、必ず一緒に書く）
+    updateTaskStatus: db.prepare(
+      "UPDATE tasks SET status = ?, completed = (? = 'done') WHERE id = ? AND user_id = ?"
+    ),
     updateTaskDueDate: db.prepare("UPDATE tasks SET due_date = ? WHERE id = ? AND user_id = ?"),
     updateTaskComment: db.prepare("UPDATE tasks SET comment = ? WHERE id = ? AND user_id = ?"),
     listSessions: db.prepare(`
@@ -645,7 +670,7 @@ function createApp({
     const text = parseTaskText(body.text);
     const dueDate = parseDueDate(body.dueDate);
     const id = crypto.randomUUID();
-    stmts.insertTask.run(id, user.id, text, 0, Date.now(), dueDate);
+    stmts.insertTask.run(id, user.id, text, 0, "todo", Date.now(), dueDate);
     sendJson(res, 201, { task: findTaskDto(id, user.id) });
   }
 
@@ -669,11 +694,13 @@ function createApp({
         } catch (err) {
           dueDate = null;
         }
+        const status = importedStatus(item);
         stmts.insertTask.run(
           crypto.randomUUID(),
           user.id,
           item.text.trim().slice(0, MAX_TASK_LENGTH),
-          item.completed === true ? 1 : 0,
+          status === "done" ? 1 : 0,
+          status,
           Number.isFinite(createdAt) && createdAt > 0 && createdAt <= now ? createdAt : now,
           dueDate
         );
@@ -695,57 +722,94 @@ function createApp({
     return toTask(stmts.findTask.get(id, userId), stmts.listTaskSessions.all(id));
   }
 
+  /** 進行中の作業を終える。今回ぶんの作業時間と合計をコメントに書き足す */
+  function closeSession(id, userId) {
+    stmts.closeTaskSession.run(Date.now(), id);
+    const durations = stmts.listTaskSessions
+      .all(id)
+      .filter((s) => s.ended_at !== null)
+      .map((s) => s.ended_at - s.started_at);
+    const current = stmts.findTask.get(id, userId).comment || "";
+    stmts.updateTaskComment.run(appendWorkTime(current, durations), id, userId);
+  }
+
   /**
-   * タスクの内容・完了状態・期日を変える。
+   * 状態を target に移す。「進行中の記録があるのは doing のときだけ」を保つため、
+   *   - doing 以外へ移すとき、計時中なら先に終了する（「終了」と同じくコメントも追記）
+   *   - doing へ移すとき、計時していなければ開始する
+   * 規則は docs/task-status.md。public/localBackend.js の moveStatus と同じ処理。
+   */
+  function moveStatus(id, userId, target) {
+    const running = Boolean(stmts.openTaskSession.get(id));
+    if (running && target !== "doing") closeSession(id, userId);
+    if (!running && target === "doing") stmts.insertTaskSession.run(id, Date.now());
+    stmts.updateTaskStatus.run(target, target, id, userId);
+  }
+
+  /**
+   * タスクの内容・状態・期日・コメントを変える。
    * 書き換えは取り消せる操作なので、削除と違って管理者でなくてもよい（自分のタスクだけ）。
    */
   async function updateTask(req, res, user, id) {
     const body = await readJson(req);
     const hasText = Object.prototype.hasOwnProperty.call(body, "text");
     const hasCompleted = body.completed !== undefined;
+    const hasStatus = body.status !== undefined;
     const hasDueDate = Object.prototype.hasOwnProperty.call(body, "dueDate");
     const hasComment = Object.prototype.hasOwnProperty.call(body, "comment");
     // timer: "start" で作業開始、"end" で作業終了。時刻はサーバーが記録する
     const hasTimer = body.timer !== undefined;
     // どれも来ていない更新は、何をしたいのか決まらないので受け付けない
-    if (!hasText && !hasCompleted && !hasDueDate && !hasComment && !hasTimer) throw invalidRequest();
+    if (!hasText && !hasCompleted && !hasStatus && !hasDueDate && !hasComment && !hasTimer) throw invalidRequest();
     if (hasTimer && body.timer !== "start" && body.timer !== "end") throw invalidRequest();
     if (hasCompleted && typeof body.completed !== "boolean") throw invalidRequest();
+    const status = hasStatus ? parseStatus(body.status) : null;
+    // 状態と計時を一度に変えると、どちらを優先するのか決まらない
+    if (hasStatus && hasTimer) throw invalidRequest();
+    // 食い違う completed と status は受け付けない（どちらが正しいのか決まらない）
+    if (hasStatus && hasCompleted && body.completed !== (status === "done")) throw invalidRequest();
 
-    let changed = 0;
-    if (hasText) {
-      changed += stmts.updateTaskText.run(parseTaskText(body.text), id, user.id).changes;
-    }
-    if (hasCompleted) {
-      changed += stmts.updateTaskCompleted.run(body.completed ? 1 : 0, id, user.id).changes;
-    }
-    if (hasDueDate) {
-      // null を渡せば期日を外せる
-      changed += stmts.updateTaskDueDate.run(parseDueDate(body.dueDate), id, user.id).changes;
-    }
-    if (hasComment) {
-      changed += stmts.updateTaskComment.run(parseComment(body.comment), id, user.id).changes;
-    }
-    if (hasTimer) {
-      if (!stmts.findTask.get(id, user.id)) throw new HttpError(404, "タスクが見つかりません");
-      const running = Boolean(stmts.openTaskSession.get(id));
-      if (body.timer === "start") {
-        if (running) throw new HttpError(409, "すでに開始しています", { code: "already_started" });
-        stmts.insertTaskSession.run(id, Date.now());
-      } else {
-        if (!running) throw new HttpError(409, "開始していません", { code: "not_started" });
-        stmts.closeTaskSession.run(Date.now(), id);
-        // 終了済みの全回の作業時間から、コメントに今回ぶんと合計を書き足す
-        const durations = stmts.listTaskSessions
-          .all(id)
-          .filter((s) => s.ended_at !== null)
-          .map((s) => s.ended_at - s.started_at);
-        const current = stmts.findTask.get(id, user.id).comment || "";
-        stmts.updateTaskComment.run(appendWorkTime(current, durations), id, user.id);
+    // 値を確かめ終えてから書く。途中で 400 になって半端に書き換わらないように
+    const text = hasText ? parseTaskText(body.text) : null;
+    const dueDate = hasDueDate ? parseDueDate(body.dueDate) : null;
+    const comment = hasComment ? parseComment(body.comment) : null;
+
+    const task = stmts.findTask.get(id, user.id);
+    if (!task) throw new HttpError(404, "タスクが見つかりません");
+
+    transaction(() => {
+      if (hasText) stmts.updateTaskText.run(text, id, user.id);
+      if (hasDueDate) stmts.updateTaskDueDate.run(dueDate, id, user.id);
+      // コメントは状態の変更より先に書く。完了にしたときの作業時間の追記を、送られてきた本文に足すため
+      if (hasComment) stmts.updateTaskComment.run(comment, id, user.id);
+
+      if (hasTimer) {
+        const running = Boolean(stmts.openTaskSession.get(id));
+        if (body.timer === "start") {
+          if (running) throw new HttpError(409, "すでに開始しています", { code: "already_started" });
+          if (task.status === "onhold") {
+            throw new HttpError(409, "保留中のタスクは開始できません", { code: "task_on_hold" });
+          }
+          if (task.status === "done") {
+            throw new HttpError(409, "完了したタスクは開始できません", { code: "task_done" });
+          }
+          moveStatus(id, user.id, "doing");
+        } else {
+          if (!running) throw new HttpError(409, "開始していません", { code: "not_started" });
+          // 終了すると一時停止。保留・完了のまま計時が残っていた古いデータは、状態をそのままにする
+          closeSession(id, user.id);
+          if (task.status === "doing") stmts.updateTaskStatus.run("paused", "paused", id, user.id);
+        }
       }
-      changed += 1;
-    }
-    if (changed === 0) throw new HttpError(404, "タスクが見つかりません");
+
+      let target = status;
+      if (!hasStatus && hasCompleted) {
+        if (body.completed) target = "done";
+        // 完了を外したら、作業したことがあれば一時停止、なければ未着手に戻す
+        else if (task.status === "done") target = stmts.listTaskSessions.all(id).length > 0 ? "paused" : "todo";
+      }
+      if (target) moveStatus(id, user.id, target);
+    });
     sendJson(res, 200, { task: findTaskDto(id, user.id) });
   }
 
